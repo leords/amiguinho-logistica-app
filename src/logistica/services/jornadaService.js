@@ -4,7 +4,9 @@ import * as sqliteService from '../database/sqliteService';
 import {
   iniciarRastreamentoGps,
   pararRastreamentoGps,
-  verificarRastreamentoAtivo
+  verificarRastreamentoAtivo,
+  capturarPosicaoInstantanea,
+  gravarPontoGps
 } from './locationTaskService';
 import { dispararSincronizacaoSeConectado } from './syncService';
 import { gerarUUID } from '../utils/uuid';
@@ -83,7 +85,26 @@ export const finalizarJornada = async ({ distanciaTotalKm = 0 } = {}) => {
 
   const dataFim = new Date().toISOString();
 
-  // 1. Interrompe a coleta de GPS em background imediatamente
+  // 1. Captura e grava o ponto GPS exato do momento do encerramento antes de desligar o rastreador
+  try {
+    const posFinal = await capturarPosicaoInstantanea();
+    if (posFinal && typeof posFinal.latitude === 'number' && typeof posFinal.longitude === 'number') {
+      await gravarPontoGps(
+        {
+          latitude: posFinal.latitude,
+          longitude: posFinal.longitude,
+          accuracy: posFinal.precisao,
+          speed: posFinal.velocidade
+        },
+        posFinal.timestamp || Date.now(),
+        { forcarGravacao: true }
+      );
+    }
+  } catch (gpsFinalErr) {
+    console.warn('[jornadaService] Não foi possível capturar coordenada final ao encerrar jornada:', gpsFinalErr.message);
+  }
+
+  // 2. Interrompe a coleta de GPS em background imediatamente
   await pararRastreamentoGps();
 
   // 2. Calcula a distância real percorrida gravada no SQLite local se não tiver sido informada

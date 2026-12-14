@@ -33,35 +33,37 @@ const calcularDistanciaMetros = (lat1, lon1, lat2, lon2) => {
 /**
  * Grava um ponto de telemetria GPS no SQLite local com velocidade em km/h e alta precisão de curva.
  */
-export const gravarPontoGps = async (coords, timestamp = Date.now()) => {
+export const gravarPontoGps = async (coords, timestamp = Date.now(), { forcarGravacao = false } = {}) => {
   try {
     if (!coords || typeof coords.latitude !== 'number' || typeof coords.longitude !== 'number') {
       return null;
     }
 
-    const agora = Date.now();
-    const diferencaMs = agora - ultimoTimestampGravado;
+    const agora = typeof timestamp === 'number' && timestamp > 0 ? timestamp : Date.now();
+    const diferencaMs = ultimoTimestampGravado > 0 ? agora - ultimoTimestampGravado : 0;
 
-    // Trava de precisão temporal rápida: se ainda não passaram 6 segundos, ignora
-    if (ultimoTimestampGravado > 0 && diferencaMs < INTERVALO_MINIMO_MS) {
-      return null;
-    }
-
-    // COLETOR INTELIGENTE (PARADO vs EM MOVIMENTO):
-    // Se o veículo estiver praticamente parado (< 18 metros) e não completou 2 minutos (120s),
-    // descarta leituras redundantes para não sujar o histórico com dezenas de pontos no mesmo quintal
-    const raioParado = GPS_CONFIG.PARADO_DISTANCIA_METROS || 18;
-    const timeoutParado = GPS_CONFIG.PARADO_TIMEOUT_MS || 120000;
-
-    if (ultimoPontoCoords && ultimoTimestampGravado > 0) {
-      const distParado = calcularDistanciaMetros(
-        ultimoPontoCoords.latitude,
-        ultimoPontoCoords.longitude,
-        coords.latitude,
-        coords.longitude
-      );
-      if (distParado < raioParado && diferencaMs < timeoutParado) {
+    if (!forcarGravacao) {
+      // Trava de precisão temporal rápida: se ainda não passaram 6 segundos, ignora
+      if (ultimoTimestampGravado > 0 && diferencaMs < INTERVALO_MINIMO_MS) {
         return null;
+      }
+
+      // COLETOR INTELIGENTE (PARADO vs EM MOVIMENTO):
+      // Se o veículo estiver praticamente parado (< 18 metros) e não completou 2 minutos (120s),
+      // descarta leituras redundantes para não sujar o histórico com dezenas de pontos no mesmo quintal
+      const raioParado = GPS_CONFIG.PARADO_DISTANCIA_METROS || 18;
+      const timeoutParado = GPS_CONFIG.PARADO_TIMEOUT_MS || 120000;
+
+      if (ultimoPontoCoords && ultimoTimestampGravado > 0) {
+        const distParado = calcularDistanciaMetros(
+          ultimoPontoCoords.latitude,
+          ultimoPontoCoords.longitude,
+          coords.latitude,
+          coords.longitude
+        );
+        if (distParado < raioParado && diferencaMs < timeoutParado) {
+          return null;
+        }
       }
     }
 
@@ -127,7 +129,7 @@ export const gravarPontoGps = async (coords, timestamp = Date.now()) => {
       statusSync: STATUS_SYNC.PENDENTE
     });
 
-    ultimoTimestampGravado = agora;
+    ultimoTimestampGravado = Math.max(ultimoTimestampGravado, agora);
     console.log(
       `[GPS] Coordenada gravada: Lat ${coords.latitude.toFixed(5)}, Lng ${coords.longitude.toFixed(5)} | Vel: ${velocidadeKmH} km/h (pico/cinemático) (delta: ${Math.round(diferencaMs / 1000)}s)`
     );
@@ -158,22 +160,16 @@ try {
         return;
       }
 
-      // Varre todo o lote de posições entregues pelo SO para capturar a maior velocidade atingida no trecho
-      let maxSpeedBatch = 0;
-      for (const loc of data.locations) {
-        if (loc && loc.coords && typeof loc.coords.speed === 'number' && loc.coords.speed > 0) {
-          const vKmh = loc.coords.speed * 3.6;
-          if (vKmh > maxSpeedBatch) maxSpeedBatch = vKmh;
-        }
-      }
+      // Ordena cronologicamente e processa todos os pontos do lote entregue pelo SO
+      // para não perder o rastro intermediário quando o app acorda do background
+      const locationsOrdenadas = [...data.locations].sort(
+        (a, b) => (a?.timestamp || 0) - (b?.timestamp || 0)
+      );
 
-      // Pega a localização mais recente do lote entregue pelo SO
-      const ultimaLoc = data.locations[data.locations.length - 1];
-      if (ultimaLoc && ultimaLoc.coords) {
-        await gravarPontoGps({
-          ...ultimaLoc.coords,
-          velocidadePico: maxSpeedBatch
-        }, ultimaLoc.timestamp);
+      for (const loc of locationsOrdenadas) {
+        if (loc && loc.coords) {
+          await gravarPontoGps(loc.coords, loc.timestamp);
+        }
       }
     });
   }
@@ -321,8 +317,8 @@ export const iniciarRastreamentoGps = async () => {
             accuracy: Location.Accuracy.High,
             timeInterval: GPS_CONFIG.TIME_INTERVAL_MS,
             distanceInterval: GPS_CONFIG.DISTANCE_INTERVAL_M,
-            deferredUpdatesInterval: GPS_CONFIG.TIME_INTERVAL_MS,
-            deferredUpdatesDistance: GPS_CONFIG.DISTANCE_INTERVAL_M,
+            deferredUpdatesInterval: 0,
+            deferredUpdatesDistance: 0,
             showsBackgroundLocationIndicator: true,
             pausesLocationUpdatesAutomatically: false,
             foregroundService: {
